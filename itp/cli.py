@@ -51,12 +51,24 @@ def cmd_send(args):
     psk = load_psk(args.psk)
     sock = socket.create_connection((args.host, args.port), timeout=30)
     s = client_session(sock, psk, impl=args.impl, audit=_audit(args, psk))
-    for m in args.message or []:
-        s.send_data(m.encode())
-    for f in args.file or []:
-        r = s.send_file(f, chunk_size=args.chunk, resume=args.resume)
-        print(f"{f}: wysłano {r['sent']}/{r['chunks']} bloków (pominięto {r['skipped']}), korzeń {r['root'].hex()}")
-    s.close()
+    if args.fault:
+        from .faults import FaultInjector, mode_expectation
+        s.fault = FaultInjector(args.fault, every=args.fault_every,
+                                on_fault=lambda m, d: print(f"SYMULACJA BŁĘDU: {d}; spodziewana reakcja: {mode_expectation(m)}"))
+    try:
+        for m in args.message or []:
+            s.send_data(m.encode())
+    except E.ITPError as e:
+        print(f"sesja przerwana przez serwer lub sieć: {e}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        for f in args.file or []:
+            r = s.send_file(f, chunk_size=args.chunk, resume=args.resume)
+            print(f"{f}: wysłano {r['sent']}/{r['chunks']} bloków (pominięto {r['skipped']}), korzeń {r['root'].hex()}")
+        s.close()
+    except E.ITPError as e:
+        print(f"sesja przerwana przez serwer lub sieć: {e}", file=sys.stderr)
+        sys.exit(2)
     print("zakończono poprawnie (FIN/FIN_ACK)")
 
 
@@ -112,6 +124,9 @@ def main(argv=None):
     sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=9000)
     sp.add_argument("-m", "--message", action="append"); sp.add_argument("-f", "--file", action="append")
     sp.add_argument("--chunk", type=int, default=64 * 1024); sp.add_argument("--resume", action="store_true")
+    from .faults import MODES as _MODES
+    sp.add_argument("--fault", choices=list(_MODES), help="symuluj błędy w wiadomościach (-m)")
+    sp.add_argument("--fault-every", type=int, default=1, help="uszkadzaj co N-tą wiadomość (domyślnie każdą)")
     sp.set_defaults(fn=cmd_send)
     sp = sub.add_parser("verify-log"); sp.add_argument("path")
     sp.add_argument("--psk"); sp.add_argument("--log-key"); sp.add_argument("--anchor", help="oczekiwane ostatnie ogniwo")

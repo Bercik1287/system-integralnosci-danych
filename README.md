@@ -15,6 +15,7 @@ Implementacja projektu ze sprawozdania (`../sprawozdanie`, `../latex`) na jednej
 | `itp/audit.py` | 6.2 AuditLog | dziennik z łańcuchem HMAC (`k_log`), weryfikacja, kotwica |
 | `itp/keys.py` | 6.2 KeyManager | PSK 32 B z pliku `0600` |
 | `itp/lenext.py` | 8.4 A15 | atak przez wydłużenie na `SHA256(k‖m)` (własny SHA-256 + `from_state`) |
+| `itp/faults.py` | 8.4 | symulacja błędów w wiadomościach (podmiana ramki po podpisaniu) |
 | `itp/bench.py` | 8.5 | uproszczone P1, P2, P5 |
 | `itp/gui.py`, `itp/gui_backend.py` | | okno graficzne (tkinter) i jego logika bez zależności od ekranu |
 
@@ -51,6 +52,12 @@ Okno (tkinter z biblioteki standardowej, bez dodatkowych zależności) ma trzy z
   „Zakończ sesję (FIN)” oraz „Zerwij połączenie (bez FIN)” do demonstracji ucięcia i wznawiania.
 - **Dziennik audytowy:** tabela wpisów, weryfikacja łańcucha HMAC i opcjonalna kotwica (ostatnie ogniwo).
 
+- **Symulacja błędów** (zakładka Klient): pole „Symuluj błędy w wiadomościach” i lista rodzajów błędu: zmiana bitu
+  w treści, w tagu lub w nagłówku, powtórzenie ramki, zamiana kolejności, usunięcie ramki albo losowy. Błąd jest
+  wprowadzany po podpisaniu ramki, tuż przed wysłaniem, więc serwer widzi dokładnie to, co zobaczyłby przy
+  prawdziwym ataku, odrzuca ramkę (`BAD_TAG` lub `REPLAY_OR_REORDER`), przerywa sesję i zapisuje zdarzenie w dzienniku.
+  Dotyczy tylko wiadomości (DATA), nie plików. Zamiana kolejności i usunięcie wychodzą na jaw dopiero przy następnej ramce.
+
 U góry wspólne ustawienia: plik PSK (można wygenerować nowy), wybór SHA-256 `own`/`lib` i plik dziennika.
 Serwer i klient można uruchomić w jednym oknie (adres 127.0.0.1) lub w dwóch oknach na dwóch maszynach.
 Logika jest w `gui_backend.py` (wątki robocze, zdarzenia przez kolejkę) i ma testy bez ekranu.
@@ -63,10 +70,12 @@ python -m itp keygen psk.key              # 32 B losowych, 0600; ten sam plik po
 python -m itp serve --psk psk.key --port 9000 --dest odebrane --log serwer.log
 python -m itp send  --psk psk.key --port 9000 -m "witaj" -f duzy.bin --log klient.log
 python -m itp send  --psk psk.key --port 9000 -f duzy.bin --resume      # wznowienie po przerwaniu
+python -m itp send  --psk psk.key --port 9000 -m a -m b -m c --fault bit_payload   # symulacja błędu (też: bit_tag,
+                                                                                    # bit_header, replay, reorder, drop, random)
 python -m itp verify-log serwer.log --psk psk.key [--anchor <ostatnie ogniwo>]
 python -m itp lenext-demo                 # A15: 100% dla SHA256(k‖m), 0% dla HMAC i SHA3
 python -m itp bench
-python -m pytest -q                       # 78 testów
+python -m pytest -q                       # 91 testów
 ```
 
 `--impl own|lib` wybiera implementację SHA-256 lokalnie (nie wpływa na protokół). Domyślnie `lib`: własna jest

@@ -105,6 +105,7 @@ class Session:
         self._fin_sent = self._fin_acked = self._peer_fin = False
         self._fin_count = 0
         self._tx_broken = False
+        self.fault = None  # FaultInjector lub None (symulacja błędów)
         if timeout is not None:
             sock.settimeout(timeout)
         try:
@@ -322,8 +323,12 @@ class Session:
         hdr = pack_header(self._alg, typ, self._sid, seq, len(payload))
         tag = self._key(self._send_label, seq >> 32).mac(hdr + payload)
         self._tx_seq = seq + 1
+        data = hdr + payload + tag
+        # hak do symulacji błędów (faults.py): podmiana ramki po podpisaniu, tuż przed wysłaniem
+        frames = [data] if self.fault is None else self.fault(data, typ)
         try:
-            self.sock.sendall(hdr + payload + tag)
+            for f in frames:
+                self.sock.sendall(f)
         except OSError as e:
             self._tx_broken = True
             if not reply:

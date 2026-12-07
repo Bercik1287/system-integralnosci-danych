@@ -177,3 +177,81 @@ def test_gui_window_end_to_end(tmp_path, monkeypatch):
             root.destroy()
         except Exception:
             pass
+
+
+def test_gui_fault_simulation_option(tmp_path, monkeypatch):
+    from tkinter import messagebox
+    from itp.gui import App
+    monkeypatch.setattr(messagebox, "showerror", lambda *a, **k: None)
+    root = tk_root()
+    try:
+        app = App(root)
+        pump = root.update
+        psk = tmp_path / "psk.key"
+        generate_psk(str(psk))
+        app.psk_var.set(str(psk))
+        app.audit_var.set(str(tmp_path / "gui.log"))
+        app.s_dest.set(str(tmp_path / "odebrane"))
+        app.s_port.set("0")
+        app._toggle_server()
+        assert wait_for(lambda: app.server.running, pump=pump)
+        app.c_port.set(str(app.server.port))
+        # opcja wyłączona: wiadomość przechodzi
+        app._connect()
+        assert wait_for(lambda: app.c_state.cget("text") == "sesja aktywna", pump=pump)
+        app.c_msg.set("poprawna")
+        app._send_msg()
+        assert wait_for(lambda: "poprawna" in app.s_log.text.get("1.0", "end"), pump=pump)
+        app.client.close()
+        assert wait_for(lambda: app.c_state.cget("text") == "sesja zamknięta", pump=pump)
+        # opcja włączona: zmiana bitu w treści -> serwer odrzuca ramkę
+        app.c_fault_on.set(True)
+        app.c_fault_label.set("Zmiana bitu w treści")
+        app._fault_changed()
+        assert "BAD_TAG" in app.c_fault_info.cget("text")
+        app._connect()
+        assert wait_for(lambda: app.c_state.cget("text") == "sesja aktywna", pump=pump)
+        app.c_msg.set("uszkodzona")
+        app._send_msg()
+        assert wait_for(lambda: "BAD_TAG" in app.s_log.text.get("1.0", "end"), pump=pump)
+        assert wait_for(lambda: app.c_state.cget("text") == "sesja przerwana", pump=pump)
+        c_text = app.c_log.text.get("1.0", "end")
+        assert "SYMULACJA BŁĘDU: Zmiana bitu w treści" in c_text
+        assert "serwer wykrył błąd" in c_text
+        # wyłączenie opcji przywraca normalne działanie
+        app.c_fault_on.set(False)
+        app._fault_changed()
+        assert "Wyłączona" in app.c_fault_info.cget("text")
+        app._connect()
+        assert wait_for(lambda: app.c_state.cget("text") == "sesja aktywna", pump=pump)
+        app.c_msg.set("znowu dobra")
+        app._send_msg()
+        assert wait_for(lambda: "znowu dobra" in app.s_log.text.get("1.0", "end"), pump=pump)
+        app._on_close()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_cli_send_with_fault_is_rejected(tmp_path, capsys):
+    from itp import cli
+    psk = tmp_path / "psk.key"
+    generate_psk(str(psk))
+    col = Collector()
+    srv = ServerRunner(col)
+    srv.start("127.0.0.1", 0, load_psk(str(psk)), "lib", str(tmp_path / "srv"), None)
+    try:
+        with pytest.raises(SystemExit) as ex:
+            cli.main(["send", "--psk", str(psk), "--port", str(srv.port), "-m", "a", "-m", "b", "-m", "c",
+                      "--fault", "bit_payload"])
+        assert ex.value.code == 2
+        out = capsys.readouterr()
+        assert "SYMULACJA BŁĘDU" in out.out
+        assert wait_for(lambda: any("BAD_TAG" in t for t in col.logs("server")))
+        # bez --fault ta sama komenda przechodzi
+        cli.main(["send", "--psk", str(psk), "--port", str(srv.port), "-m", "ok"])
+        assert "zakończono poprawnie" in capsys.readouterr().out
+    finally:
+        srv.stop()

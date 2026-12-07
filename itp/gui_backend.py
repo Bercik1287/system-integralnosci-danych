@@ -11,12 +11,14 @@ zdarzenia przez ``emit(kind, *args)``:
 from __future__ import annotations
 
 import os
+import select
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from . import errors as E
 from .audit import AuditLog, derive_log_key
+from .faults import FaultInjector, mode_expectation
 from .session import DataEvent, FileEvent, FinEvent, client_session, server_session
 
 
@@ -117,7 +119,32 @@ class ClientRunner:
     def __init__(self, emit):
         self.emit = emit
         self.session = None
+        self.fault_mode: str | None = None  # None = bez symulacji błędów
         self._pool = ThreadPoolExecutor(max_workers=1)
+
+    # --- symulacja błędów w wiadomościach (faults.py)
+    def _injector(self):
+        def noted(mode, label):
+            self._log("warn", f"SYMULACJA BŁĘDU: {label}. Spodziewana reakcja serwera: {mode_expectation(mode)}")
+        return FaultInjector(self.fault_mode, on_fault=noted)
+
+    def set_fault(self, mode: str | None) -> None:
+        """Włącza (tryb z faults.MODES) lub wyłącza (None) uszkadzanie wysyłanych wiadomości."""
+        self.fault_mode = mode
+        if self.session is not None:
+            self.session.fault = self._injector() if mode else None
+
+    def _await_reaction(self) -> None:
+        """Po wiadomości z symulacją czeka chwilę na reakcję serwera (ALERT i zamknięcie sesji)."""
+        sock = self.session.sock
+        ready, _, _ = select.select([sock], [], [], 0.6)
+        if not ready:
+            return
+        try:
+            self.session.recv_event()
+        except (E.PeerAlert, E.TruncatedError, E.ProtocolError):
+            self._log("err", "serwer wykrył błąd i przerwał sesję (ALERT). Połącz się ponownie, aby kontynuować.")
+            self.emit("state", "client", "failed")
 
     def _log(self, lvl, text):
         self.emit("log", "client", lvl, text)
@@ -147,6 +174,8 @@ class ClientRunner:
             except Exception:
                 self.session = None
                 raise
+            if self.fault_mode:
+                self.session.fault = self._injector()
             self._log("ok", f"połączono z {host}:{port}; sesja aktywna, klucze wyprowadzone")
             self.emit("state", "client", "active")
         return self._run(work)
@@ -155,6 +184,8 @@ class ClientRunner:
         def work():
             self.session.send_data(text.encode())
             self._log("info", f"wysłano DATA: {text!r}")
+            if self.session.fault is not None:
+                self._await_reaction()
         return self._run(work)
 
     def send_file(self, path, chunk_size, resume):

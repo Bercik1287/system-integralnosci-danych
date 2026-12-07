@@ -9,6 +9,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from .audit import derive_log_key, read_entries, verify_log
+from .faults import MODES, mode_expectation
 from .gui_backend import ClientRunner, ServerRunner, make_audit
 from .keys import generate_psk, load_psk
 
@@ -148,6 +149,22 @@ class App(ttk.Frame):
         self.c_msg_entry.bind("<Return>", lambda e: self._send_msg())
         self.c_send = ttk.Button(msg, text="Wyślij", command=self._send_msg)
         self.c_send.pack(side="left", padx=(6, 0))
+
+        fa = ttk.LabelFrame(f, text="Symulacja błędów (do demonstracji wykrywania)", padding=6)
+        fa.pack(fill="x", pady=(0, 6))
+        self.c_fault_on = tk.BooleanVar(value=False)
+        self.c_fault_label = tk.StringVar(value=MODES["random"][0])
+        r0 = ttk.Frame(fa)
+        r0.pack(fill="x")
+        ttk.Checkbutton(r0, text="Symuluj błędy w wiadomościach", variable=self.c_fault_on,
+                        command=self._fault_changed).pack(side="left")
+        self.c_fault_combo = ttk.Combobox(r0, textvariable=self.c_fault_label, state="readonly", width=34,
+                                          values=[v[0] for v in MODES.values()])
+        self.c_fault_combo.pack(side="left", padx=8)
+        self.c_fault_combo.bind("<<ComboboxSelected>>", lambda e: self._fault_changed())
+        self.c_fault_info = ttk.Label(fa, text="", wraplength=640, foreground="#a15c00")
+        self.c_fault_info.pack(anchor="w", pady=(4, 0))
+        self._fault_changed()
 
         fl = ttk.LabelFrame(f, text="Plik (drzewo Merkle, wznawianie)", padding=6)
         fl.pack(fill="x")
@@ -299,6 +316,20 @@ class App(ttk.Frame):
             messagebox.showerror("Blok", "Rozmiar bloku musi być liczbą.")
             return
         self.client.send_file(path, chunk, self.c_resume.get())
+
+    def _fault_mode(self) -> str | None:
+        if not self.c_fault_on.get():
+            return None
+        label = self.c_fault_label.get()
+        return next((k for k, v in MODES.items() if v[0] == label), "random")
+
+    def _fault_changed(self):
+        mode = self._fault_mode()
+        self.client.set_fault(mode)
+        self.c_fault_info.configure(
+            text=("Każda wysłana wiadomość zostanie uszkodzona po podpisaniu (jak w sieci). "
+                  "Spodziewana reakcja serwera: " + mode_expectation(mode)) if mode else
+            "Wyłączona: wiadomości wysyłane są bez zmian.")
 
     # ---------------------------------------------------------------- dziennik
 
