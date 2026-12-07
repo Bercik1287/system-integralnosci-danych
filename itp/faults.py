@@ -50,8 +50,14 @@ class FaultInjector:
         self.on_fault = on_fault
         self._seen = 0
         self._held: bytes | None = None
+        self._pass_next = False  # po usunięciu ramki następna przechodzi, by luka wyszła na jaw
         self.count = 0
         self.last_mode: str | None = None
+
+    @property
+    def holding(self) -> bool:
+        """Prawda, gdy jedna ramka jest wstrzymana (zamiana kolejności) i czeka na następną."""
+        return self._held is not None
 
     def _flip(self, frame: bytes, pos: int) -> bytes:
         b = bytearray(frame)
@@ -72,6 +78,9 @@ class FaultInjector:
             return [frame, held]
         if typ not in self.types:
             return [frame]
+        if self._pass_next:
+            self._pass_next = False
+            return [frame]
         self._seen += 1
         if self._seen % self.every:
             return [frame]
@@ -90,6 +99,7 @@ class FaultInjector:
         if mode == "replay":
             return [frame, frame]
         if mode == "drop":
+            self._pass_next = True
             return out
         if mode == "reorder":
             self._held = frame

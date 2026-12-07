@@ -108,7 +108,8 @@ class ServerRunner:
             log("warn", "połączenie zerwane bez FIN (TRUNCATED): dane niezatwierdzone odrzucone"
                 f" ({pending} wiadomości); częściowe pliki zachowane do wznowienia")
         except E.ITPError as e:
-            log("err", f"sesja odrzucona: {e}")
+            extra = f"; odrzucono {pending} niezatwierdzonych wiadomości" if pending else ""
+            log("err", f"sesja odrzucona: {e}{extra}")
         except Exception as e:  # noqa: BLE001
             log("err", f"błąd: {e}")
 
@@ -142,8 +143,15 @@ class ClientRunner:
             return
         try:
             self.session.recv_event()
-        except (E.PeerAlert, E.TruncatedError, E.ProtocolError):
+        except E.PeerAlert:
             self._log("err", "serwer wykrył błąd i przerwał sesję (ALERT). Połącz się ponownie, aby kontynuować.")
+            self.emit("state", "client", "failed")
+        except E.TruncatedError:
+            self._log("err", "serwer zamknął połączenie bez ALERT (np. z powodu bezczynności), a nie z powodu "
+                             "wykrytego błędu. Połącz się ponownie, aby kontynuować.")
+            self.emit("state", "client", "failed")
+        except E.ProtocolError as e:
+            self._log("err", f"klient odrzucił ramkę od serwera: {e}. Połącz się ponownie.")
             self.emit("state", "client", "failed")
 
     def _log(self, lvl, text):
@@ -182,11 +190,31 @@ class ClientRunner:
 
     def send_message(self, text):
         def work():
+            inj = self.session.fault
+            before = inj.count if inj else 0
+            was_holding = bool(inj and inj.holding)
             self.session.send_data(text.encode())
-            self._log("info", f"wysłano DATA: {text!r}")
+            self._log(*self._describe_send(text, inj, before, was_holding))
             if self.session.fault is not None:
                 self._await_reaction()
         return self._run(work)
+
+    @staticmethod
+    def _describe_send(text, inj, before, was_holding):
+        """Zwraca (poziom, tekst) opisujący, co FAKTYCZNIE opuściło klienta."""
+        if inj is None or inj.count == before:
+            if was_holding:
+                return ("warn", f"wysłano DATA {text!r} PRZED wstrzymaną wcześniej ramką (kolejność zamieniona)")
+            return ("info", f"wysłano DATA: {text!r}")
+        mode = inj.last_mode
+        if mode == "drop":
+            return ("warn", f"NIE wysłano DATA {text!r}: ramka usunięta. Serwer wykryje lukę dopiero przy następnej ramce")
+        if mode == "reorder":
+            return ("warn", f"wstrzymano DATA {text!r}: zostanie wysłana po następnej ramce (kolejność zamieniona), "
+                            "więc serwer na razie jej nie widzi")
+        if mode == "replay":
+            return ("warn", f"wysłano DATA {text!r} dwukrotnie (ta sama ramka)")
+        return ("warn", f"wysłano DATA {text!r} z uszkodzeniem")
 
     def send_file(self, path, chunk_size, resume):
         def work():

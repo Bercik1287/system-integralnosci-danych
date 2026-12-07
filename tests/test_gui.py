@@ -173,6 +173,9 @@ def test_gui_window_end_to_end(tmp_path, monkeypatch):
         assert errors
         app._on_close()
     finally:
+        app = None  # noqa: F841
+        import gc
+        gc.collect()  # zmienne tkinter sprzątamy przed zniszczeniem okna (bez ostrzeżeń w innym wątku)
         try:
             root.destroy()
         except Exception:
@@ -229,6 +232,9 @@ def test_gui_fault_simulation_option(tmp_path, monkeypatch):
         assert wait_for(lambda: "znowu dobra" in app.s_log.text.get("1.0", "end"), pump=pump)
         app._on_close()
     finally:
+        app = None  # noqa: F841
+        import gc
+        gc.collect()  # zmienne tkinter sprzątamy przed zniszczeniem okna (bez ostrzeżeń w innym wątku)
         try:
             root.destroy()
         except Exception:
@@ -255,3 +261,79 @@ def test_cli_send_with_fault_is_rejected(tmp_path, capsys):
         assert "zakończono poprawnie" in capsys.readouterr().out
     finally:
         srv.stop()
+
+
+def _client_logs(col):
+    return col.logs("client")
+
+
+def _connect_pair(tmp_path, col, mode):
+    srv = ServerRunner(col)
+    srv.start("127.0.0.1", 0, PSK, "lib", str(tmp_path / "srv"), None)
+    cli = ClientRunner(col)
+    cli.set_fault(mode)
+    cli.connect("127.0.0.1", srv.port, PSK, "lib", None).result(10)
+    return srv, cli
+
+
+def test_messages_say_what_actually_left_the_client(tmp_path):
+    col = Collector()
+    srv, cli = _connect_pair(tmp_path, col, "drop")
+    cli.send_message("pierwsza").result(5)
+    assert any("NIE wysłano" in t and "pierwsza" in t for t in _client_logs(col))
+    assert not any("wysłano DATA: 'pierwsza'" in t for t in _client_logs(col))
+    # druga wiadomość przechodzi (po usunięciu następna nie jest uszkadzana) i ujawnia lukę
+    cli.send_message("druga").result(5)
+    assert wait_for(lambda: any("REPLAY_OR_REORDER" in t for t in col.logs("server")))
+    assert any("serwer wykrył błąd i przerwał sesję (ALERT)" in t for t in _client_logs(col))
+    srv.stop()
+
+
+def test_reorder_is_described_as_held_then_swapped(tmp_path):
+    col = Collector()
+    srv, cli = _connect_pair(tmp_path, col, "reorder")
+    cli.send_message("jeden").result(5)
+    assert any("wstrzymano DATA 'jeden'" in t for t in _client_logs(col))
+    assert not any("DATA 'jeden'" in t for t in col.logs("server"))  # serwer jej jeszcze nie widzi
+    cli.send_message("dwa").result(5)
+    assert any("PRZED wstrzymaną" in t for t in _client_logs(col))
+    assert wait_for(lambda: any("REPLAY_OR_REORDER" in t for t in col.logs("server")))
+    srv.stop()
+
+
+def test_server_reports_discarded_uncommitted_messages(tmp_path):
+    col = Collector()
+    srv, cli = _connect_pair(tmp_path, col, None)
+    cli.send_message("dobra").result(5)
+    cli.set_fault("replay")
+    cli.send_message("zduplikowana").result(5)
+    assert wait_for(lambda: any("odrzucono 2 niezatwierdzonych wiadomości" in t for t in col.logs("server")))
+    assert any("dwukrotnie" in t for t in _client_logs(col))
+    srv.stop()
+
+
+def test_closed_connection_is_not_reported_as_detected_error(tmp_path):
+    """Serwer zamyka połączenie bez ALERT (np. bezczynność): klient nie może twierdzić, że wykrył błąd."""
+    import socket
+    import threading
+    from itp.session import server_session
+    lsock = socket.create_server(("127.0.0.1", 0))
+    port = lsock.getsockname()[1]
+
+    def serve():
+        conn, _ = lsock.accept()
+        s = server_session(conn, PSK, timeout=5)
+        s.abort()  # zamknięcie gniazda bez FIN i bez ALERT
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    col = Collector()
+    cli = ClientRunner(col)
+    cli.set_fault("bit_payload")
+    cli.connect("127.0.0.1", port, PSK, "lib", None).result(10)
+    t.join(5)
+    cli.send_message("x").result(10)
+    lsock.close()
+    logs = _client_logs(col)
+    assert any("bez ALERT" in x for x in logs), logs
+    assert not any("wykrył błąd i przerwał sesję (ALERT)" in x for x in logs)
