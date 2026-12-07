@@ -1,0 +1,179 @@
+import os
+import queue
+import time
+
+import pytest
+
+from itp.audit import derive_log_key, read_entries, verify_log
+from itp.gui_backend import ClientRunner, ServerRunner, make_audit
+from itp.keys import generate_psk, load_psk
+
+PSK = bytes(range(32))
+
+
+def wait_for(pred, timeout=8.0, pump=None):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if pump:
+            pump()
+        if pred():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class Collector:
+    def __init__(self):
+        self.q = queue.Queue()
+        self.events = []
+
+    def __call__(self, *ev):
+        self.events.append(ev)
+
+    def logs(self, target):
+        return [e[3] for e in self.events if e[0] == "log" and e[1] == target]
+
+    def states(self, target):
+        return [e[2] for e in self.events if e[0] == "state" and e[1] == target]
+
+
+def start_pair(tmp_path, col):
+    audit = make_audit(str(tmp_path / "a.log"), PSK)
+    srv = ServerRunner(col)
+    srv.start("127.0.0.1", 0, PSK, "lib", str(tmp_path / "srv"), audit)
+    cli = ClientRunner(col)
+    return srv, cli, audit
+
+
+def test_backend_message_file_and_fin(tmp_path):
+    col = Collector()
+    srv, cli, audit = start_pair(tmp_path, col)
+    src = tmp_path / "plik.bin"
+    src.write_bytes(os.urandom(150_000))
+    cli.connect("127.0.0.1", srv.port, PSK, "lib", audit).result(10)
+    assert col.states("client")[-1] == "active"
+    cli.send_message("witaj").result(5)
+    cli.send_file(str(src), 16384, False).result(10)
+    cli.close().result(5)
+    assert col.states("client")[-1] == "closed"
+    assert wait_for(lambda: any("FIN: sesja zakończona" in t for t in col.logs("server")))
+    assert (tmp_path / "srv" / "plik.bin").read_bytes() == src.read_bytes()
+    assert any("DATA (niezatwierdzone)" in t and "witaj" in t for t in col.logs("server"))
+    assert any(e[0] == "progress" and e[1] == e[2] for e in col.events)
+    srv.stop()
+    assert col.states("server")[-1] == "stopped"
+    assert verify_log(str(tmp_path / "a.log"), derive_log_key(PSK)) is None
+
+
+def test_backend_abort_then_resume(tmp_path):
+    col = Collector()
+    srv, cli, audit = start_pair(tmp_path, col)
+    src = tmp_path / "duzy.bin"
+    src.write_bytes(os.urandom(4096 * 60))
+    cli.connect("127.0.0.1", srv.port, PSK, "lib", audit).result(10)
+    started = []
+
+    def prog(done, total, skipped):
+        started.append(done)
+        if done == 10:
+            cli.session.abort()
+
+    with pytest.raises(Exception):
+        cli.session.send_file(str(src), chunk_size=4096, progress=prog)
+    assert wait_for(lambda: any("TRUNCATED" in t for t in col.logs("server")))
+    cli2 = ClientRunner(col)
+    cli2.connect("127.0.0.1", srv.port, PSK, "lib", audit).result(10)
+    cli2.send_file(str(src), 4096, True).result(10)
+    cli2.close().result(5)
+    assert wait_for(lambda: (tmp_path / "srv" / "duzy.bin").exists())
+    assert (tmp_path / "srv" / "duzy.bin").read_bytes() == src.read_bytes()
+    assert any("pominięto" in e[3] for e in col.events if e[0] == "progress")
+    srv.stop()
+
+
+def test_backend_wrong_psk_reports_error(tmp_path):
+    col = Collector()
+    srv, cli, audit = start_pair(tmp_path, col)
+    cli.connect("127.0.0.1", srv.port, bytes(32), "lib", None).result(10)
+    assert col.states("client")[-1] in ("failed", "idle")
+    assert any(e[0] == "log" and e[2] == "err" for e in col.events)
+    assert wait_for(lambda: any("odrzucona" in t for t in col.logs("server")))
+    srv.stop()
+
+
+def test_backend_abort_when_not_connected_is_noop():
+    ClientRunner(Collector()).abort()
+
+
+def test_keys_require_private_permissions(tmp_path):
+    p = tmp_path / "k"
+    generate_psk(str(p))
+    assert len(load_psk(str(p))) == 32
+    os.chmod(p, 0o644)
+    with pytest.raises(PermissionError):
+        load_psk(str(p))
+
+
+def tk_root():
+    tk = pytest.importorskip("tkinter")
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        pytest.skip("brak ekranu")
+    try:
+        return tk.Tk()
+    except tk.TclError:
+        pytest.skip("brak dostępu do ekranu")
+
+
+def test_gui_window_end_to_end(tmp_path, monkeypatch):
+    from tkinter import messagebox
+    from itp.gui import App
+    errors = []
+    monkeypatch.setattr(messagebox, "showerror", lambda *a, **k: errors.append(a))
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a, **k: errors.append(a))
+    root = tk_root()
+    try:
+        app = App(root)
+        pump = root.update
+        psk = tmp_path / "psk.key"
+        generate_psk(str(psk))
+        app.psk_var.set(str(psk))
+        app.audit_var.set(str(tmp_path / "gui.log"))
+        app.s_dest.set(str(tmp_path / "odebrane"))
+        app.s_port.set("0")
+        app._toggle_server()
+        assert wait_for(lambda: app.s_btn.cget("text") == "Zatrzymaj serwer", pump=pump)
+        assert app.server.running
+        app.c_port.set(str(app.server.port))
+        assert str(app.c_send.cget("state")) == "disabled"
+        app._connect()
+        assert wait_for(lambda: app.c_state.cget("text") == "sesja aktywna", pump=pump)
+        assert str(app.c_send.cget("state")) == "normal"
+        app.c_msg.set("z okna")
+        app._send_msg()
+        src = tmp_path / "f.bin"
+        src.write_bytes(os.urandom(70_000))
+        app.c_file.set(str(src))
+        app.c_chunk.set("8192")
+        app._send_file()
+        assert wait_for(lambda: "gotowe" in app.c_prog_text.cget("text"), pump=pump)
+        app.client.close()
+        assert wait_for(lambda: app.c_state.cget("text") == "sesja zamknięta", pump=pump)
+        assert wait_for(lambda: (tmp_path / "odebrane" / "f.bin").exists(), pump=pump)
+        assert (tmp_path / "odebrane" / "f.bin").read_bytes() == src.read_bytes()
+        s_text = app.s_log.text.get("1.0", "end")
+        assert "z okna" in s_text and "PLIK zapisany" in s_text
+        app._refresh_audit()
+        assert len(app.tree.get_children()) >= 2
+        app._set_anchor()
+        app._verify_audit()
+        assert "spójny" in app.a_info.cget("text")
+        # zła ścieżka do PSK: komunikat błędu, brak wyjątku
+        app.psk_var.set(str(tmp_path / "nie-ma"))
+        app._connect()
+        assert errors
+        app._on_close()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
